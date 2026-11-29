@@ -25,7 +25,9 @@ impl fmt::Debug for ExprMember {
 
 impl ParseNested for ExprMember {
     fn parse_nested(expr: Box<Expr>, input: ParseStream<'_>) -> Result<Self> {
-        Ok(Self { expr, dot_token: input.parse()?, member: input.parse()? })
+        // After a dot, only an identifier or `address` is allowed.
+        // https://docs.soliditylang.org/en/latest/grammar.html#syntax-rule-SolidityParser.expression
+        Ok(Self { expr, dot_token: input.parse()?, member: Box::new(Expr::Ident(input.parse()?)) })
     }
 }
 

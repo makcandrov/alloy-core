@@ -6,8 +6,8 @@ use std::fmt;
 use syn::{
     Result, Token,
     ext::IdentExt,
-    parse::{Parse, ParseStream},
-    token::{Brace, Bracket, Paren},
+    parse::{Lookahead1, Parse, ParseStream},
+    token::{Bracket, Paren},
 };
 
 mod array;
@@ -131,17 +131,7 @@ impl Parse for Expr {
         let _ = input.call(syn::Attribute::parse_outer)?;
 
         debug!("  > Expr: {:?}", input.to_string());
-        let mut expr = Self::parse_simple(input)?;
-        debug!("  < Expr: {expr:?}");
-        loop {
-            let (new, cont) = Self::parse_nested(expr, input)?;
-            if cont {
-                debug!(" << Expr: {new:?}");
-                expr = new;
-            } else {
-                return Ok(new);
-            }
-        }
+        Self::parse_expression(input)
     }
 }
 
@@ -211,14 +201,105 @@ impl Expr {
         None
     }
 
-    fn parse_simple(input: ParseStream<'_>) -> Result<Self> {
+    /// Parses an expression, including assignments and conditionals.
+    fn parse_expression(input: ParseStream<'_>) -> Result<Self> {
+        // `||` (level 13) is the loosest binary operator.
+        let expression = Self::parse_binary_expression(input, 13)?;
+        if BinOp::peek_op(input).is_some_and(BinOp::is_assignment_op) {
+            ExprBinary::parse_nested(expression.into(), input).map(Self::Binary)
+        } else if input.peek(Token![?]) {
+            // Undocumented: as in solc, both branches are full expressions, so `a ? b : c = d` is
+            // `a ? b : (c = d)`.
+            // https://github.com/ethereum/solidity/blob/08ec22bd62087af25ac665653b117b2c3e19c9ab/libsolidity/parsing/Parser.cpp#L1841-L1850
+            ExprTernary::parse_nested(expression.into(), input).map(Self::Ternary)
+        } else {
+            Ok(expression)
+        }
+    }
+
+    /// Parses a unary expression followed by any binary operators with a precedence of at most
+    /// `max_precedence`.
+    ///
+    /// Like solc's parser, this is named after a precedence level: the result is only an
+    /// [`Expr::Binary`] if such an operator follows.
+    fn parse_binary_expression(input: ParseStream<'_>, max_precedence: u8) -> Result<Self> {
+        let mut expression = Self::parse_unary_expression(input)?;
+        while BinOp::peek_op(input).is_some_and(|op| op.precedence() <= max_precedence) {
+            expression = Self::Binary(ExprBinary::parse_nested(expression.into(), input)?);
+            debug!(" << Expr: {expression:?}");
+        }
+        Ok(expression)
+    }
+
+    /// Parses a left-hand-side expression with any prefix operators or one postfix `++`/`--`.
+    ///
+    /// Like solc's parser, this is named after a precedence level: the result may be the
+    /// left-hand-side expression alone.
+    fn parse_unary_expression(input: ParseStream<'_>) -> Result<Self> {
+        // "The unary `+` operator is now disallowed."
+        // https://docs.soliditylang.org/en/latest/050-breaking-changes.html#syntax
+        if input.peek(Token![+]) && !input.peek2(Token![+]) {
+            return Err(input.error("Use of unary + is disallowed."));
+        }
         let lookahead = input.lookahead1();
+        if UnOp::peek(input, &lookahead) {
+            input.parse().map(Self::Unary)
+        } else if lookahead.peek(kw::delete) {
+            input.parse().map(Self::Delete)
+        } else {
+            let sub_expression = Self::parse_left_hand_side_expression(input, lookahead)?;
+            // Undocumented: as in solc, at most one postfix `++`/`--` is allowed and nothing may
+            // follow it.
+            // https://github.com/ethereum/solidity/blob/08ec22bd62087af25ac665653b117b2c3e19c9ab/libsolidity/parsing/Parser.cpp#L1902-L1913
+            if PostUnOp::peek(input, &input.lookahead1()) {
+                ExprPostfix::parse_nested(sub_expression.into(), input).map(Self::Postfix)
+            } else {
+                Ok(sub_expression)
+            }
+        }
+    }
+
+    /// Parses a primary, `new` or `payable` expression, followed by any accesses and calls.
+    ///
+    /// Solidity reference:
+    /// <https://docs.soliditylang.org/en/latest/grammar.html#syntax-rule-SolidityParser.expression>
+    fn parse_left_hand_side_expression(
+        input: ParseStream<'_>,
+        lookahead: Lookahead1<'_>,
+    ) -> Result<Self> {
+        let mut expression = if lookahead.peek(kw::new) {
+            input.parse().map(Self::New)?
+        } else if lookahead.peek(kw::payable) {
+            input.parse().map(Self::Payable)?
+        } else {
+            Self::parse_primary_expression(input, lookahead)?
+        };
+        debug!("  < Expr: {expression:?}");
+        loop {
+            expression = if input.peek(Bracket) {
+                ExprIndex::parse_nested(expression.into(), input).map(Self::Index)?
+            } else if input.peek(Token![.]) {
+                ExprMember::parse_nested(expression.into(), input).map(Self::Member)?
+            } else if input.peek(Paren) {
+                ExprCall::parse_nested(expression.into(), input).map(Self::Call)?
+            } else if ExprCallOptions::peek(input) {
+                ExprCallOptions::parse_nested(expression.into(), input).map(Self::CallOptions)?
+            } else {
+                return Ok(expression);
+            };
+            debug!(" << Expr: {expression:?}");
+        }
+    }
+
+    /// Parses a tuple, inline array, literal, `type(...)`, identifier or elementary type name.
+    ///
+    /// Solidity reference:
+    /// <https://docs.soliditylang.org/en/latest/grammar.html#syntax-rule-SolidityParser.expression>
+    fn parse_primary_expression(input: ParseStream<'_>, lookahead: Lookahead1<'_>) -> Result<Self> {
         if lookahead.peek(Paren) {
             input.parse().map(Self::Tuple)
         } else if lookahead.peek(Bracket) {
             input.parse().map(Self::Array)
-        } else if UnOp::peek(input, &lookahead) {
-            input.parse().map(Self::Unary)
         } else if Lit::peek(&lookahead) {
             match (input.parse()?, input.call(SubDenomination::parse_opt)?) {
                 (Lit::Number(number), Some(denom)) => {
@@ -229,14 +310,8 @@ impl Expr {
                     Err(syn::Error::new(denom.span(), "unexpected subdenomination for literal"))
                 }
             }
-        } else if lookahead.peek(kw::payable) {
-            input.parse().map(Self::Payable)
         } else if lookahead.peek(Token![type]) {
             input.parse().map(Self::TypeCall)
-        } else if lookahead.peek(kw::new) {
-            input.parse().map(Self::New)
-        } else if lookahead.peek(kw::delete) {
-            input.parse().map(Self::Delete)
         } else if lookahead.peek(Ident::peek_any) {
             let ident = input.call(Ident::parse_any)?;
             let ty = Type::parse_ident(ident.clone()).parse_payable(input);
@@ -245,39 +320,108 @@ impl Expr {
             Err(lookahead.error())
         }
     }
+}
 
-    /// Parse an expression that starts with an expression.
-    ///
-    /// Returns `(ParseResult, continue_parsing)`
-    fn parse_nested(expr: Self, input: ParseStream<'_>) -> Result<(Self, bool)> {
-        macro_rules! parse {
-            (break) => {
-                Ok((expr, false))
-            };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LitNumber, Stmt};
 
-            ($map:expr) => {
-                ParseNested::parse_nested(expr.into(), input).map(|e| ($map(e), true))
-            };
+    /// Renders `expr` with every operation parenthesized.
+    fn render(expr: &Expr) -> String {
+        match expr {
+            Expr::Binary(e) => format!("({} {} {})", render(&e.left), e.op, render(&e.right)),
+            Expr::Unary(e) => format!("({}{})", e.op, render(&e.expr)),
+            Expr::Delete(e) => format!("(delete {})", render(&e.expr)),
+            Expr::Postfix(e) => format!("({}{})", render(&e.expr), e.op),
+            Expr::Ternary(e) => {
+                format!("({} ? {} : {})", render(&e.cond), render(&e.if_true), render(&e.if_false))
+            }
+            Expr::Member(e) => format!("({}.{})", render(&e.expr), render(&e.member)),
+            Expr::Index(e) => format!("{}[{}]", render(&e.expr), render(e.start.as_ref().unwrap())),
+            Expr::Call(e) => match &e.args.list {
+                ArgListImpl::Unnamed(args) => {
+                    let args = args.iter().map(render).collect::<Vec<_>>();
+                    format!("{}({})", render(&e.expr), args.join(", "))
+                }
+                ArgListImpl::Named(_) => unimplemented!(),
+            },
+            Expr::CallOptions(e) => format!("{}{{..}}", render(&e.expr)),
+            Expr::Tuple(e) if e.elems.len() == 1 => render(&e.elems[0]),
+            Expr::Ident(ident) => ident.to_string(),
+            Expr::Lit(Lit::Number(LitNumber::Int(n))) => n.base10_digits().to_string(),
+            _ => unimplemented!("{expr:?}"),
         }
+    }
 
-        let lookahead = input.lookahead1();
-        if lookahead.peek(Bracket) {
-            parse!(Self::Index)
-        } else if lookahead.peek(Brace) {
-            // Special case: `try` stmt block
-            if input.peek2(kw::catch) { parse!(break) } else { parse!(Self::CallOptions) }
-        } else if lookahead.peek(Paren) {
-            parse!(Self::Call)
-        } else if lookahead.peek(Token![.]) {
-            parse!(Self::Member)
-        } else if lookahead.peek(Token![?]) {
-            parse!(Self::Ternary)
-        } else if PostUnOp::peek(input, &lookahead) {
-            parse!(Self::Postfix)
-        } else if BinOp::peek(input, &lookahead) {
-            parse!(Self::Binary)
-        } else {
-            parse!(break)
-        }
+    /// Asserts that `src` parses and renders as `expected`.
+    #[track_caller]
+    fn check(src: &str, expected: &str) {
+        let expr: Expr = syn::parse_str(src).unwrap();
+        assert_eq!(render(&expr), expected, "{src}");
+    }
+
+    /// Asserts that parsing `src` fails with the error message `expected`.
+    #[track_caller]
+    fn check_err(src: &str, expected: &str) {
+        let err = syn::parse_str::<Expr>(src).unwrap_err();
+        assert_eq!(err.to_string(), expected, "{src}");
+    }
+
+    #[test]
+    fn binary_precedence() {
+        check("1 + 2 + 3", "((1 + 2) + 3)");
+        check("10 - 2 - 1", "((10 - 2) - 1)");
+        check("2 * 2 + 1", "((2 * 2) + 1)");
+        check("1 + 2 * 3", "(1 + (2 * 3))");
+        check("2 ** 2 + 1", "((2 ** 2) + 1)");
+        check("2 ** 3 ** 2", "(2 ** (3 ** 2))");
+        check("a * b ** c", "(a * (b ** c))");
+        check("(1 + 2) * 3", "((1 + 2) * 3)");
+        check("1 << 2 + 3", "(1 << (2 + 3))");
+        check("a & b == c", "((a & b) == c)");
+        check("a | b ^ c & d", "(a | (b ^ (c & d)))");
+        check("a < b == c < d", "((a < b) == (c < d))");
+        check("a || b && c", "(a || (b && c))");
+        check("a && b || c", "((a && b) || c)");
+    }
+
+    #[test]
+    fn assignment_and_ternary() {
+        check("a = b = c", "(a = (b = c))");
+        check("a += b * c", "(a += (b * c))");
+        check("a + b ? c : d + e", "((a + b) ? c : (d + e))");
+        check("a ? b : c ? d : e", "(a ? b : (c ? d : e))");
+        check("x = a ? b : c", "(x = (a ? b : c))");
+        check("a ? b : c = d", "(a ? b : (c = d))");
+    }
+
+    #[test]
+    fn unary_and_postfix_precedence() {
+        check("-a + b", "((-a) + b)");
+        check("-a ** 2", "((-a) ** 2)");
+        check("!a && b", "((!a) && b)");
+        check("~a[i] & b", "((~a[i]) & b)");
+        check("i++ + 1", "((i++) + 1)");
+        check("delete a[i]", "(delete a[i])");
+        check("a.b + c", "((a.b) + c)");
+        check("a.b.c", "((a.b).c)");
+        check("a.b(c) * 2", "((a.b)(c) * 2)");
+        check("f(x) * g(y) + h[1]", "((f(x) * g(y)) + h[1])");
+        check("a.f{value: 1}(x) + 1", "((a.f){..}(x) + 1)");
+    }
+
+    #[test]
+    fn rejected_like_solc() {
+        check_err("+a", "Use of unary + is disallowed.");
+        check_err("a + (+b)", "Use of unary + is disallowed.");
+        check_err("a++.b", "unexpected token");
+    }
+
+    #[test]
+    fn brace_after_expression_is_try_block() {
+        let _: Stmt = syn::parse_str("try a.f() { x = 1; } catch {}").unwrap();
+        let _: Stmt = syn::parse_str("try a.f{value: 1}() {} catch {}").unwrap();
+        let _: Stmt = syn::parse_str("try a.f() returns (uint256 v) { x = v; } catch {}").unwrap();
     }
 }

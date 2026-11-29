@@ -697,6 +697,18 @@ macro_rules! op_enum {
                 )||+
             }
 
+            /// Returns the next operator without consuming it.
+            pub fn peek_op(input: ::syn::parse::ParseStream<'_>) -> Option<Self> {
+                $(
+                    if op_enum!(@peek input, input, $($op)+ $($peek)?) {
+                        Some(Self::$variant($(input.fork().parse::<::syn::Token![$op]>().ok()?),+))
+                    } else
+                )+
+                {
+                    None
+                }
+            }
+
             pub const fn as_str(self) -> &'static str {
                 match self {$(
                     Self::$variant(..) => concat!($(stringify!($op)),+),

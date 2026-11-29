@@ -1783,3 +1783,44 @@ fn enum_builders() {
     let manual = IExampleEvents::Transfer_1(Transfer_1 { from, value: amount });
     assert_eq!(built, manual);
 }
+
+#[test]
+fn array_size() {
+    sol! {
+        struct Struct {
+            uint[2+2+1] a;
+            uint[2*2 + 1] b;
+            uint[2**2 + 1] c;
+            uint[10 - 2 - 1] d;
+            uint[100 / 10 / 2] e;
+            uint[1 + 2 * 3] f;
+            uint[(1 + 2) * 3] g;
+            uint[7 % 4 * 2] h;
+            uint[2 * 3 ** 2] i;
+            uint[2 ** 3 ** 2] j;
+            uint[1 << 2 + 1] k;
+            uint[16 >> 2 >> 1] l;
+            uint[6 | 3 & 9] m;
+            uint[5 ^ 3 & 1] n;
+            uint[~1 & 3] o;
+        }
+    }
+
+    let _ = Struct {
+        a: [U256::ZERO; 2 + 2 + 1],
+        b: [U256::ZERO; 2 * 2 + 1],
+        c: [U256::ZERO; 2usize.pow(2) + 1],
+        d: [U256::ZERO; (10 - 2) - 1],
+        e: [U256::ZERO; (100 / 10) / 2],
+        f: [U256::ZERO; 1 + (2 * 3)],
+        g: [U256::ZERO; (1 + 2) * 3],
+        h: [U256::ZERO; (7 % 4) * 2],
+        i: [U256::ZERO; 2 * 3usize.pow(2)],
+        j: [U256::ZERO; 2usize.pow(3u32.pow(2))],
+        k: [U256::ZERO; 1 << (2 + 1)],
+        l: [U256::ZERO; (16 >> 2) >> 1],
+        m: [U256::ZERO; 6 | (3 & 9)],
+        n: [U256::ZERO; 5 ^ (3 & 1)],
+        o: [U256::ZERO; !1 & 3],
+    };
+}
